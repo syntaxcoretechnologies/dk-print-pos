@@ -143,8 +143,15 @@ export default function PosTerminal({
   const [bookSets, setBookSets] = useState<BookSetTemplate[]>([]);
   const [activeSetId, setActiveSetId] = useState<string>('');
   const [bookQty, setBookQty] = useState<number>(50);
+  const [bookQtyInput, setBookQtyInput] = useState<string>('50');
   const [scanQuery, setScanQuery] = useState<string>('');
   const scanInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Track initial book-set seed & manual edits so background reloads never reset user input
+  const initializedSetRef = useRef<boolean>(false);
+  const userEditedBookQtyRef = useRef<boolean>(false);
+  const bookSetsRef = useRef<BookSetTemplate[]>([]);
+  const inventoryByIdRef = useRef>(new Map());
 
   // Step 1: Paper
   const [paperSize, setPaperSize] = useState<string>('A4');
@@ -256,9 +263,12 @@ export default function PosTerminal({
         setCustomers(custRows as Customer[]);
       }
 
+      const invMap = new Map<string, InventoryItem>();
       if (invRows) {
-        setInventoryItems(
-          (invRows as Array<Record<string, unknown>>).map((raw) => ({
+        const mappedInv: InventoryItem[] = (
+          invRows as Array<Record<string, unknown>>
+        ).map((raw) => {
+          const item: InventoryItem = {
             id: String(raw.id),
             branch_id: raw.branch_id ? String(raw.branch_id) : null,
             sku: String(raw.sku ?? ''),
@@ -271,8 +281,12 @@ export default function PosTerminal({
             unit_cost: Number(raw.unit_cost ?? 0),
             barcode: raw.barcode ? String(raw.barcode) : null,
             item_type: raw.item_type === 'print_component' ? 'print_component' : 'retail',
-          }))
-        );
+          };
+          invMap.set(item.id, item);
+          return item;
+        });
+        inventoryByIdRef.current = invMap;
+        setInventoryItems(mappedInv);
       }
 
       if (setRows) {
@@ -297,10 +311,18 @@ export default function PosTerminal({
           default_book_qty: Number(s.default_book_qty ?? 50),
           items: itemsBySet.get(String(s.id)) ?? [],
         }));
+        bookSetsRef.current = parsedSets;
         setBookSets(parsedSets);
-        if (parsedSets.length > 0 && !activeSetId) {
-          setActiveSetId(parsedSets[0].id);
-          setBookQty(parsedSets[0].default_book_qty);
+
+        if (parsedSets.length > 0 && !initializedSetRef.current) {
+          initializedSetRef.current = true;
+          const firstSet = parsedSets[0];
+          const defaultQty = Math.max(1, firstSet.default_book_qty || 50);
+          setActiveSetId((prev) => prev || firstSet.id);
+          if (!userEditedBookQtyRef.current) {
+            setBookQty(defaultQty);
+            setBookQtyInput(String(defaultQty));
+          }
         }
       }
 
@@ -357,7 +379,7 @@ export default function PosTerminal({
       active = false;
       supabase.removeChannel(channel);
     };
-  }, [branchId, activeSetId]);
+  }, [branchId]);
 
   const inventoryById = useMemo(() => {
     const map = new Map<string, InventoryItem>();
@@ -480,33 +502,49 @@ export default function PosTerminal({
   }
 
   function applyBookSet(setId: string, overrideBookQty?: number) {
-    const tpl = bookSets.find((s) => s.id === setId);
+    const tpl = bookSetsRef.current.find((s) => s.id === setId) ?? bookSets.find((s) => s.id === setId);
     if (!tpl) {
       setStatusMsg('Book Set template එකක් හම්බවුණේ නැහැ.');
       return;
     }
-    const targetBookQty = Math.max(1, overrideBookQty ?? tpl.default_book_qty);
+    const parsedInput = Number(bookQtyInput);
+    const targetBookQty = Math.max(
+      1,
+      overrideBookQty ?? (Number.isFinite(parsedInput) && parsedInput > 0 ? parsedInput : bookQty || tpl.default_book_qty)
+    );
+    userEditedBookQtyRef.current = true;
     setActiveSetId(setId);
     setBookQty(targetBookQty);
+    setBookQtyInput(String(targetBookQty));
+
+    const mapToUse = inventoryById.size > 0 ? inventoryById : inventoryByIdRef.current;
 
     setCart((prev) => {
       const nonSetLines = prev.filter(
         (c) => !(Boolean(c.inventory_id) && Boolean(c.per_book_qty))
       );
-      const scaled = scaleBookSetLines(tpl, inventoryById, targetBookQty, []);
+      const scaled = scaleBookSetLines(tpl, mapToUse, targetBookQty, []);
       return [...scaled, ...nonSetLines];
     });
     setStatusMsg(
-      `${tpl.name} (${targetBookQty} books) load වුණා — Transport වෙනම step 6 එකෙන් add කරන්න.`
+      `${tpl.name} (${targetBookQty} books) cart එකට add වුණා — Transport වෙනම step 6 එකෙන් add කරන්න.`
     );
   }
 
-  function handleBookQtyChange(nextQty: number) {
-    const safeQty = Math.max(1, nextQty || 1);
+  function handleBookQtyInputChange(raw: string) {
+    userEditedBookQtyRef.current = true;
+    setBookQtyInput(raw);
+
+    const parsed = Number(raw);
+    if (!raw.trim() || !Number.isFinite(parsed) || parsed <= 0) return;
+
+    const safeQty = Math.max(1, Math.floor(parsed));
     setBookQty(safeQty);
 
-    const tpl = bookSets.find((s) => s.id === activeSetId);
+    const tpl = bookSetsRef.current.find((s) => s.id === activeSetId) ?? bookSets.find((s) => s.id === activeSetId);
     if (!tpl) return;
+
+    const mapToUse = inventoryById.size > 0 ? inventoryById : inventoryByIdRef.current;
 
     setCart((prev) => {
       const hasSetLines = prev.some(
@@ -516,9 +554,16 @@ export default function PosTerminal({
       const nonSetLines = prev.filter(
         (c) => !(Boolean(c.inventory_id) && Boolean(c.per_book_qty))
       );
-      const scaled = scaleBookSetLines(tpl, inventoryById, safeQty, prev);
+      const scaled = scaleBookSetLines(tpl, mapToUse, safeQty, prev);
       return [...scaled, ...nonSetLines];
     });
+  }
+
+  function handleBookQtyBlur() {
+    const parsed = Number(bookQtyInput);
+    const safeQty = Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : bookQty || 50;
+    setBookQty(safeQty);
+    setBookQtyInput(String(safeQty));
   }
 
   function handleAddBuilderToBill() {
@@ -1019,8 +1064,9 @@ export default function PosTerminal({
             <input
               type="number"
               min={1}
-              value={bookQty}
-              onChange={(e) => handleBookQtyChange(Number(e.target.value))}
+              value={bookQtyInput}
+              onChange={(e) => handleBookQtyInputChange(e.target.value)}
+              onBlur={handleBookQtyBlur}
               className={`w-20 rounded-xl border px-2 py-2 text-sm font-bold text-center ${inputSurface}`}
             />
           </label>
