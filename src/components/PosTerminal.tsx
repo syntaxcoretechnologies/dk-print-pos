@@ -21,12 +21,21 @@ import {
   X,
   Sun,
   Moon,
+  Search,
+  Package,
 } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { calculateInvoicePricing } from '@/lib/pricing';
 import PrintableInvoiceModal, {
   type PrintableInvoiceData,
 } from '@/components/PrintableInvoiceModal';
+import {
+  scaleBookSetLines,
+  type BookSetTemplate,
+  type CartLine,
+  type GroupKey,
+  type InventoryItem,
+} from '@/types/pos';
 
 interface PosTerminalProps {
   branchId: string;
@@ -34,7 +43,6 @@ interface PosTerminalProps {
   branchName: string;
 }
 
-type GroupKey = 'paper' | 'cover' | 'laminating' | 'binding' | 'finishing' | 'transport';
 type PaymentMode = 'cash' | 'credit' | 'split';
 type ThemeMode = 'dark' | 'light';
 
@@ -56,15 +64,6 @@ interface PrintOption {
   price?: number;
   branch_id?: string | null;
   is_custom?: boolean;
-}
-
-interface CartLine {
-  id: string;
-  group_key: GroupKey;
-  label: string;
-  qty: number;
-  unitPrice: number;
-  note?: string;
 }
 
 const PAPER_SIZES = ['A3', 'A4', 'A5', 'B4', 'B5', 'Legal'];
@@ -115,6 +114,19 @@ const DEFAULT_OPTIONS: PrintOption[] = [
   ),
 ];
 
+function mapCategoryToGroupKey(category: string, name: string): GroupKey | 'retail' {
+  const n = name.toLowerCase();
+  if (n.includes('paper')) return 'paper';
+  if (n.includes('cover')) return 'cover';
+  if (n.includes('lam')) return 'laminating';
+  if (n.includes('bind')) return 'binding';
+  if (n.includes('finish')) return 'finishing';
+  if (category === 'paper') return 'paper';
+  if (category === 'media') return 'cover';
+  if (category === 'finishing') return 'finishing';
+  return 'retail';
+}
+
 export default function PosTerminal({
   branchId,
   branchCode,
@@ -125,6 +137,14 @@ export default function PosTerminal({
   const [options, setOptions] = useState<PrintOption[]>(DEFAULT_OPTIONS);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
+
+  // Inventory, Barcode Search & Book Sets
+  const [inventoryItems, setInventoryItems] = useState<InventoryItem[]>([]);
+  const [bookSets, setBookSets] = useState<BookSetTemplate[]>([]);
+  const [activeSetId, setActiveSetId] = useState<string>('');
+  const [bookQty, setBookQty] = useState<number>(50);
+  const [scanQuery, setScanQuery] = useState<string>('');
+  const scanInputRef = useRef<HTMLInputElement | null>(null);
 
   // Step 1: Paper
   const [paperSize, setPaperSize] = useState<string>('A4');
@@ -200,7 +220,13 @@ export default function PosTerminal({
   useEffect(() => {
     let active = true;
     async function loadData() {
-      const [{ data: custRows }, { data: optRows }] = await Promise.all([
+      const [
+        { data: custRows },
+        { data: optRows },
+        { data: invRows },
+        { data: setRows },
+        { data: setItemRows },
+      ] = await Promise.all([
         supabase
           .from('customers')
           .select('id, name, phone, credit_balance')
@@ -209,12 +235,75 @@ export default function PosTerminal({
           .from('print_options')
           .select('id, group_key, size, label, price, branch_id')
           .order('size', { ascending: true }),
+        supabase
+          .from('inventory_items')
+          .select(
+            'id, branch_id, sku, name, category, size_or_gsm, unit, stock_qty, reorder_level, unit_cost, barcode, item_type'
+          )
+          .order('name', { ascending: true }),
+        supabase
+          .from('book_sets')
+          .select('id, name, default_book_qty')
+          .order('created_at', { ascending: true }),
+        supabase
+          .from('book_set_items')
+          .select('book_set_id, inventory_item_id, per_book_qty'),
       ]);
 
       if (!active) return;
+
       if (custRows && custRows.length > 0) {
         setCustomers(custRows as Customer[]);
       }
+
+      if (invRows) {
+        setInventoryItems(
+          (invRows as Array<Record<string, unknown>>).map((raw) => ({
+            id: String(raw.id),
+            branch_id: raw.branch_id ? String(raw.branch_id) : null,
+            sku: String(raw.sku ?? ''),
+            name: String(raw.name ?? ''),
+            category: String(raw.category ?? 'other'),
+            size_or_gsm: raw.size_or_gsm ? String(raw.size_or_gsm) : null,
+            unit: String(raw.unit ?? 'pcs'),
+            stock_qty: Number(raw.stock_qty ?? 0),
+            reorder_level: Number(raw.reorder_level ?? 0),
+            unit_cost: Number(raw.unit_cost ?? 0),
+            barcode: raw.barcode ? String(raw.barcode) : null,
+            item_type: raw.item_type === 'print_component' ? 'print_component' : 'retail',
+          }))
+        );
+      }
+
+      if (setRows) {
+        const itemsBySet = new Map<
+          string,
+          { inventory_item_id: string; per_book_qty: number }[]
+        >();
+        for (const r of (setItemRows ?? []) as Array<Record<string, unknown>>) {
+          const sid = String(r.book_set_id);
+          const list = itemsBySet.get(sid) ?? [];
+          list.push({
+            inventory_item_id: String(r.inventory_item_id),
+            per_book_qty: Number(r.per_book_qty ?? 0),
+          });
+          itemsBySet.set(sid, list);
+        }
+        const parsedSets: BookSetTemplate[] = (
+          setRows as Array<Record<string, unknown>>
+        ).map((s) => ({
+          id: String(s.id),
+          name: String(s.name),
+          default_book_qty: Number(s.default_book_qty ?? 50),
+          items: itemsBySet.get(String(s.id)) ?? [],
+        }));
+        setBookSets(parsedSets);
+        if (parsedSets.length > 0 && !activeSetId) {
+          setActiveSetId(parsedSets[0].id);
+          setBookQty(parsedSets[0].default_book_qty);
+        }
+      }
+
       if (optRows && optRows.length > 0) {
         const normalizedRows = (optRows as Array<Record<string, unknown>>).map(
           (raw) => {
@@ -268,7 +357,26 @@ export default function PosTerminal({
       active = false;
       supabase.removeChannel(channel);
     };
-  }, [branchId]);
+  }, [branchId, activeSetId]);
+
+  const inventoryById = useMemo(() => {
+    const map = new Map<string, InventoryItem>();
+    for (const item of inventoryItems) map.set(item.id, item);
+    return map;
+  }, [inventoryItems]);
+
+  const filteredScanItems = useMemo(() => {
+    const q = scanQuery.trim().toLowerCase();
+    if (!q) return [];
+    return inventoryItems
+      .filter(
+        (item) =>
+          item.name.toLowerCase().includes(q) ||
+          item.sku.toLowerCase().includes(q) ||
+          (item.barcode && item.barcode.toLowerCase().includes(q))
+      )
+      .slice(0, 8);
+  }, [inventoryItems, scanQuery]);
 
   const selectedCustomer = customers.find((c) => c.id === selectedCustomerId) ?? null;
 
@@ -287,20 +395,23 @@ export default function PosTerminal({
 
   const activePaperOption =
     paperOptions.find(
-      (o) => (o.size ?? o.size_code) === paperSize && (o.label ?? o.sub_label) === paperSub
+      (o) =>
+        (o.size ?? o.size_code) === paperSize && (o.label ?? o.sub_label) === paperSub
     ) ??
     paperOptions.find((o) => (o.size ?? o.size_code) === paperSize) ??
     { unit_price: 15, price: 15 };
 
   const activeCoverOption =
     coverOptions.find(
-      (o) => (o.size ?? o.size_code) === coverSize && (o.label ?? o.sub_label) === coverGsm
+      (o) =>
+        (o.size ?? o.size_code) === coverSize && (o.label ?? o.sub_label) === coverGsm
     ) ??
     { unit_price: 65, price: 65 };
 
   const activeLamOption =
     lamOptions.find(
-      (o) => (o.size ?? o.size_code) === lamSize && (o.label ?? o.sub_label) === lamType
+      (o) =>
+        (o.size ?? o.size_code) === lamSize && (o.label ?? o.sub_label) === lamType
     ) ??
     { unit_price: 80, price: 80 };
 
@@ -320,6 +431,95 @@ export default function PosTerminal({
     paidNow: effectivePaidNow,
     isSameDaySettled: sameDaySettled && paymentMode === 'cash',
   });
+
+  function addInventoryItemToCart(item: InventoryItem) {
+    setCart((prev) => {
+      const idx = prev.findIndex(
+        (c) => c.inventory_id === item.id && !c.per_book_qty
+      );
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], qty: next[idx].qty + 1 };
+        return next;
+      }
+      return [
+        ...prev,
+        {
+          id: `inv-${item.id}-${Date.now()}`,
+          group_key: mapCategoryToGroupKey(item.category, item.name),
+          label: item.name,
+          qty: 1,
+          unitPrice: Number(item.unit_cost),
+          inventory_id: item.id,
+        },
+      ];
+    });
+    setStatusMsg(`${item.name} bill එකට add වුණා.`);
+  }
+
+  function handleScanKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key !== 'Enter') return;
+    const trimmed = scanQuery.trim();
+    if (!trimmed) return;
+
+    const exactBarcode = inventoryItems.find(
+      (i) => i.barcode && i.barcode.toLowerCase() === trimmed.toLowerCase()
+    );
+    if (exactBarcode) {
+      e.preventDefault();
+      addInventoryItemToCart(exactBarcode);
+      setScanQuery('');
+      return;
+    }
+
+    if (filteredScanItems.length === 1) {
+      e.preventDefault();
+      addInventoryItemToCart(filteredScanItems[0]);
+      setScanQuery('');
+    }
+  }
+
+  function applyBookSet(setId: string, overrideBookQty?: number) {
+    const tpl = bookSets.find((s) => s.id === setId);
+    if (!tpl) {
+      setStatusMsg('Book Set template එකක් හම්බවුණේ නැහැ.');
+      return;
+    }
+    const targetBookQty = Math.max(1, overrideBookQty ?? tpl.default_book_qty);
+    setActiveSetId(setId);
+    setBookQty(targetBookQty);
+
+    setCart((prev) => {
+      const nonSetLines = prev.filter(
+        (c) => !(Boolean(c.inventory_id) && Boolean(c.per_book_qty))
+      );
+      const scaled = scaleBookSetLines(tpl, inventoryById, targetBookQty, []);
+      return [...scaled, ...nonSetLines];
+    });
+    setStatusMsg(
+      `${tpl.name} (${targetBookQty} books) load වුණා — Transport වෙනම step 6 එකෙන් add කරන්න.`
+    );
+  }
+
+  function handleBookQtyChange(nextQty: number) {
+    const safeQty = Math.max(1, nextQty || 1);
+    setBookQty(safeQty);
+
+    const tpl = bookSets.find((s) => s.id === activeSetId);
+    if (!tpl) return;
+
+    setCart((prev) => {
+      const hasSetLines = prev.some(
+        (c) => Boolean(c.inventory_id) && Boolean(c.per_book_qty)
+      );
+      if (!hasSetLines) return prev;
+      const nonSetLines = prev.filter(
+        (c) => !(Boolean(c.inventory_id) && Boolean(c.per_book_qty))
+      );
+      const scaled = scaleBookSetLines(tpl, inventoryById, safeQty, prev);
+      return [...scaled, ...nonSetLines];
+    });
+  }
 
   function handleAddBuilderToBill() {
     const added: CartLine[] = [];
@@ -421,8 +621,38 @@ export default function PosTerminal({
   function updateQty(id: string, delta: number) {
     setCart((prev) =>
       prev
-        .map((c) => (c.id === id ? { ...c, qty: c.qty + delta } : c))
+        .map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                qty: Number((c.qty + delta).toFixed(3)),
+                qty_overridden: c.per_book_qty ? true : c.qty_overridden,
+              }
+            : c
+        )
         .filter((c) => c.qty > 0)
+    );
+  }
+
+  function setExactQty(id: string, qty: number) {
+    setCart((prev) =>
+      prev.map((c) =>
+        c.id === id
+          ? {
+              ...c,
+              qty: Math.max(0, qty),
+              qty_overridden: c.per_book_qty ? true : c.qty_overridden,
+            }
+          : c
+      )
+    );
+  }
+
+  function setExactUnitPrice(id: string, unitPrice: number) {
+    setCart((prev) =>
+      prev.map((c) =>
+        c.id === id ? { ...c, unitPrice: Math.max(0, unitPrice) } : c
+      )
     );
   }
 
@@ -545,14 +775,8 @@ export default function PosTerminal({
     // Map cart items to branch-scoped stock deductions if linked to inventory_items
     const stockDeductions = cart
       .map((item) => {
-        const record = item as unknown as {
-          inventory_id?: string | null;
-          inventoryId?: string | null;
-          qty?: number;
-          quantity?: number;
-        };
-        const inventoryId = record.inventory_id ?? record.inventoryId ?? null;
-        const qty = Number(record.qty ?? record.quantity ?? 0);
+        const inventoryId = item.inventory_id ?? null;
+        const qty = Number(item.qty ?? 0);
         if (!inventoryId || qty <= 0) return null;
         return { inventory_id: inventoryId, qty };
       })
@@ -623,21 +847,11 @@ export default function PosTerminal({
       creditAmount: computedCredit,
       previousDue: prevDue,
       balanceDueAfter: pricing.balanceDueAfter,
-      lines: cart.map((item) => {
-        const record = item as unknown as {
-          label?: string;
-          name?: string;
-          qty?: number;
-          quantity?: number;
-          unitPrice?: number;
-          unit_price?: number;
-        };
-        return {
-          label: record.label ?? record.name ?? 'Print Item',
-          qty: Number(record.qty ?? record.quantity ?? 1),
-          unitPrice: Number(record.unitPrice ?? record.unit_price ?? 0),
-        };
-      }),
+      lines: cart.map((item) => ({
+        label: item.label || 'Print Item',
+        qty: Number(item.qty ?? 1),
+        unitPrice: Number(item.unitPrice ?? 0),
+      })),
       createdAt: new Date().toLocaleString(),
     });
 
@@ -735,6 +949,81 @@ export default function PosTerminal({
             <Plus className="h-4 w-4" />
             <span>Add Category</span>
           </button>
+        </div>
+      </div>
+
+      {/* Quick Bar: Barcode / Name Search + Book Set Templates */}
+      <div className={`rounded-2xl border p-4 grid grid-cols-1 lg:grid-cols-12 gap-3 items-center ${surface}`}>
+        <div className="lg:col-span-6 relative">
+          <div className="relative flex items-center">
+            <Search className={`h-4 w-4 absolute left-3.5 ${muted}`} />
+            <input
+              ref={scanInputRef}
+              type="text"
+              value={scanQuery}
+              onChange={(e) => setScanQuery(e.target.value)}
+              onKeyDown={handleScanKeyDown}
+              placeholder="Barcode scan (Enter) හෝ Item name / SKU search..."
+              className={`w-full rounded-xl border pl-10 pr-3 py-2.5 text-sm ${inputSurface}`}
+            />
+          </div>
+          {filteredScanItems.length > 0 && (
+            <div className={`absolute z-30 mt-1.5 w-full rounded-xl border shadow-xl overflow-hidden ${surface}`}>
+              {filteredScanItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    addInventoryItemToCart(item);
+                    setScanQuery('');
+                  }}
+                  className={`w-full px-3.5 py-2.5 text-left text-xs flex items-center justify-between border-b last:border-b-0 border-slate-500/15 hover:bg-emerald-500/10`}
+                >
+                  <div>
+                    <div className="font-semibold text-sm">{item.name}</div>
+                    <div className={muted}>
+                      {item.barcode ? `#${item.barcode} · ` : `${item.sku} · `}
+                      Stock: {item.stock_qty} {item.unit}
+                    </div>
+                  </div>
+                  <span className="font-bold text-emerald-500">
+                    Rs. {Number(item.unit_cost).toLocaleString()}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="lg:col-span-6 flex flex-wrap items-center justify-end gap-2">
+          <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-400">
+            <Package className="h-4 w-4" />
+            <span>Book Set:</span>
+          </div>
+          {bookSets.map((s) => (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => applyBookSet(s.id)}
+              className={`rounded-xl px-3 py-2 text-xs font-bold border transition ${
+                activeSetId === s.id
+                  ? 'bg-sky-500 text-slate-950 border-sky-400'
+                  : subSurface
+              }`}
+            >
+              {s.name}
+            </button>
+          ))}
+          <label className={`inline-flex items-center gap-1.5 text-xs ${muted}`}>
+            <span>Books:</span>
+            <input
+              type="number"
+              min={1}
+              value={bookQty}
+              onChange={(e) => handleBookQtyChange(Number(e.target.value))}
+              className={`w-20 rounded-xl border px-2 py-2 text-sm font-bold text-center ${inputSurface}`}
+            />
+          </label>
         </div>
       </div>
 
@@ -1230,45 +1519,72 @@ export default function PosTerminal({
             <div className="space-y-2 flex-1 min-h-0 max-h-[38vh] overflow-y-auto pr-1">
               {cart.length === 0 ? (
                 <div className={`rounded-xl border border-dashed p-6 text-center text-xs ${muted}`}>
-                  Left side එකෙන් items select කරලා Bill එකට add කරන්න.
+                  Left side එකෙන් items select කරලා (හෝ Barcode/Book Set) Bill එකට add කරන්න.
                 </div>
               ) : (
                 cart.map((line) => (
                   <div
                     key={line.id}
-                    className={`flex items-center justify-between gap-2 rounded-xl border p-3 ${subSurface}`}
+                    className={`rounded-xl border p-3 space-y-2 ${subSurface}`}
                   >
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold truncate">{line.label}</div>
-                      <div className={`text-xs ${muted}`}>
-                        Rs. {line.unitPrice.toLocaleString()} × {line.qty} ={' '}
-                        <span className="text-emerald-500 font-semibold">
-                          Rs. {(line.qty * line.unitPrice).toLocaleString()}
-                        </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold truncate">{line.label}</div>
+                        <div className={`text-xs ${muted}`}>
+                          Line Total:{' '}
+                          <span className="text-emerald-500 font-semibold">
+                            Rs. {(line.qty * line.unitPrice).toLocaleString()}
+                          </span>
+                        </div>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => updateQty(line.id, -1)}
-                        className={`h-9 w-9 rounded-lg border flex items-center justify-center ${surface}`}
-                      >
-                        <Minus className="h-4 w-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => updateQty(line.id, 1)}
-                        className={`h-9 w-9 rounded-lg border flex items-center justify-center ${surface}`}
-                      >
-                        <Plus className="h-4 w-4" />
-                      </button>
                       <button
                         type="button"
                         onClick={() => removeLine(line.id)}
-                        className="h-9 w-9 rounded-lg bg-rose-500/15 text-rose-500 flex items-center justify-center"
+                        className="h-8 w-8 rounded-lg bg-rose-500/15 text-rose-500 flex items-center justify-center shrink-0"
                       >
                         <Trash2 className="h-4 w-4" />
                       </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => updateQty(line.id, -1)}
+                          className={`h-8 w-8 rounded-lg border flex items-center justify-center ${surface}`}
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <input
+                          type="number"
+                          step="any"
+                          min={0}
+                          value={line.qty}
+                          onChange={(e) => setExactQty(line.id, Number(e.target.value))}
+                          className={`w-16 text-center rounded-lg border py-1 text-xs font-bold ${inputSurface}`}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => updateQty(line.id, 1)}
+                          className={`h-8 w-8 rounded-lg border flex items-center justify-center ${surface}`}
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+
+                      <label className={`inline-flex items-center gap-1 text-[11px] ${muted}`}>
+                        <span>Rs.</span>
+                        <input
+                          type="number"
+                          step="any"
+                          min={0}
+                          value={line.unitPrice}
+                          onChange={(e) =>
+                            setExactUnitPrice(line.id, Number(e.target.value))
+                          }
+                          className={`w-20 text-right rounded-lg border px-1.5 py-1 text-xs font-bold ${inputSurface}`}
+                        />
+                      </label>
                     </div>
                   </div>
                 ))
@@ -1479,6 +1795,13 @@ export default function PosTerminal({
             </div>
           </form>
         </div>
+      )}
+
+      {printableInvoice && (
+        <PrintableInvoiceModal
+          invoice={printableInvoice}
+          onClose={() => setPrintableInvoice(null)}
+        />
       )}
     </div>
   );
